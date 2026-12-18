@@ -1,0 +1,306 @@
+name: QA
+
+# Informational check: posts one QA report comment per PR but is not meant to
+# be a required status check. Driven by .factory/skills/qa (config.yaml is the
+# single source of truth for app path patterns and evidence toggles).
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Branch to diff against'
+        required: false
+        default: main
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: qa-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qa:
+    # Fork PRs get no secrets and a read-only token, so they cannot run droid or comment.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.draft == false &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    # A job timeout overrides continue-on-error, so it must cover a cold build plus the capped QA step.
+    timeout-minutes: 75
+    env:
+      NODE_OPTIONS: '--max-old-space-size=10240'
+      QA_LOG_DIR: /tmp/qa-stack
+      RUN_ID: ${{ github.run_id }}
+      BASE_REF: ${{ github.base_ref || inputs.base_ref || 'main' }}
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+    steps:
+      # The agent reads untrusted page, log and diff content, so no GitHub credential stays in .git/config.
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect affected apps and evidence settings
+        id: scope
+        env:
+          HAS_FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$QA_LOG_DIR" qa-results
+          git diff --name-only "origin/${BASE_REF}...HEAD" > "$QA_LOG_DIR/changed-files.txt"
+          yq -o=json '.' .factory/skills/qa/config.yaml > "$QA_LOG_DIR/qa-config.json"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import fnmatch, json, os
+          log_dir = os.environ["QA_LOG_DIR"]
+          config = json.load(open(f"{log_dir}/qa-config.json"))
+          changed = [line.strip() for line in open(f"{log_dir}/changed-files.txt") if line.strip()]
+          affected = {
+              name: any(fnmatch.fnmatch(path, pattern) for path in changed for pattern in app["path_patterns"])
+              for name, app in config["apps"].items()
+          }
+          has_key = os.environ.get("HAS_FACTORY_API_KEY") == "true"
+          video = bool(config.get("video_evidence", False))
+          compose = video and bool(config.get("droid_control", {}).get("compose", False))
+          any_affected = any(affected.values())
+          for name, value in affected.items():
+              print(f"{name}={str(value and has_key).lower()}")
+          print(f"any={str(any_affected).lower()}")
+          print(f"ready={str(any_affected and has_key).lower()}")
+          print(f"stack={str(has_key and bool(affected.get('web') or affected.get('api') or affected.get('cli'))).lower()}")
+          print(f"interactive={str(has_key and bool(affected.get('web') or affected.get('cli') or affected.get('website'))).lower()}")
+          print(f"apps={','.join(name for name, value in affected.items() if value) or 'none'}")
+          print(f"video={str(video).lower()}")
+          print(f"compose={str(compose).lower()}")
+          print(f"imagemagick={str(bool(config.get('imagemagick', False))).lower()}")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - name: No app changed
+        if: steps.scope.outputs.any != 'true'
+        run: |
+          {
+            echo '## QA Report'
+            echo
+            echo '| # | Test Case | App | Persona | Result | Notes |'
+            echo '| --- | --------- | --- | ------- | ------ | ----- |'
+            echo '| 1 | Diff scope | none | - | :grey_question: INCONCLUSIVE | No app code changed -- QA not applicable for this diff. |'
+          } > qa-results/report.md
+
+      - name: Missing FACTORY_API_KEY
+        if: steps.scope.outputs.any == 'true' && steps.scope.outputs.ready != 'true'
+        env:
+          AFFECTED_APPS: ${{ steps.scope.outputs.apps }}
+        run: |
+          {
+            echo '## QA Report'
+            echo
+            echo '| # | Test Case | App | Persona | Result | Notes |'
+            echo '| --- | --------- | --- | ------- | ------ | ----- |'
+            echo "| 1 | QA run | ${AFFECTED_APPS} | - | :no_entry: BLOCKED | The FACTORY_API_KEY repository secret is not set, so droid cannot run. |"
+          } > qa-results/report.md
+
+      - name: Install dependencies
+        if: steps.scope.outputs.ready == 'true'
+        uses: ./.github/actions/yarn-install
+
+      - name: Restore Nx build cache
+        if: steps.scope.outputs.stack == 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (restore)
+        with:
+          key: v4-qa-build-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            v4-qa-build-${{ github.head_ref || github.ref_name }}-
+            v4-qa-build-main-
+            v4-e2e-build-main-
+          path: |
+            .nx
+            node_modules/.cache
+            packages/*/node_modules/.cache
+
+      - name: Install ImageMagick
+        if: steps.scope.outputs.interactive == 'true' && steps.scope.outputs.imagemagick == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+
+      # agent-browser needs ffmpeg to finalize WebM recordings; Compose needs it to render.
+      - name: Install ffmpeg
+        if: steps.scope.outputs.interactive == 'true' && (steps.scope.outputs.video == 'true' || steps.scope.outputs.compose == 'true')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install terminal QA tools
+        if: steps.scope.outputs.cli == 'true'
+        env:
+          VIDEO: ${{ steps.scope.outputs.video }}
+          COMPOSE: ${{ steps.scope.outputs.compose }}
+        run: |
+          npm install -g tuistory
+          if [ "$VIDEO" = "true" ]; then sudo apt-get update -qq && sudo apt-get install -y -qq asciinema; fi
+          if [ "$COMPOSE" = "true" ]; then cargo install --locked --git https://github.com/asciinema/agg; fi
+
+      - name: Build local stack from the branch
+        id: prepare
+        if: steps.scope.outputs.stack == 'true'
+        timeout-minutes: 30
+        run: bash .factory/skills/qa/scripts/start-local-stack.sh prepare
+        continue-on-error: true
+
+      - name: Save Nx build cache
+        if: steps.scope.outputs.stack == 'true' && steps.prepare.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 (save)
+        with:
+          key: v4-qa-build-${{ github.head_ref || github.ref_name }}-${{ github.sha }}
+          path: |
+            .nx
+            node_modules/.cache
+            packages/*/node_modules/.cache
+
+      - name: Start local stack
+        if: steps.scope.outputs.stack == 'true' && steps.prepare.outcome == 'success'
+        timeout-minutes: 6
+        run: |
+          nohup bash .factory/skills/qa/scripts/start-local-stack.sh serve > "$QA_LOG_DIR/stack.log" 2>&1 &
+          if ! timeout 300 bash -c 'until curl -sf http://localhost:3000/healthz > /dev/null; do sleep 3; done'; then
+            echo "Stack did not become healthy" >&2
+            tail -n 80 "$QA_LOG_DIR/stack.log" "$QA_LOG_DIR/server.log" >&2 || true
+            exit 1
+          fi
+        continue-on-error: true
+
+      - name: Build CLI
+        if: steps.scope.outputs.cli == 'true'
+        timeout-minutes: 15
+        run: npx nx build twenty-cli
+        continue-on-error: true
+
+      - name: Start website dev server
+        if: steps.scope.outputs.website == 'true'
+        timeout-minutes: 15
+        run: |
+          npx nx run-many -t build -p twenty-shared twenty-ui
+          nohup npx nx run twenty-website:dev > "$QA_LOG_DIR/website.log" 2>&1 &
+          timeout 240 bash -c 'until curl -sf http://localhost:3002/ > /dev/null; do sleep 3; done' \
+            || { tail -n 80 "$QA_LOG_DIR/website.log" >&2; exit 1; }
+        continue-on-error: true
+
+      # .factory/settings.json enables droid-control@factory-plugins at project scope on startup.
+      - name: Install droid CLI
+        if: steps.scope.outputs.ready == 'true'
+        run: |
+          curl -fsSL https://app.factory.ai/cli | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.factory/bin" >> "$GITHUB_PATH"
+
+      - name: Run QA
+        id: qa
+        if: steps.scope.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
+          # Only handed to the agent when video evidence is on; it is a repo-scoped PAT.
+          QA_EVIDENCE_TOKEN: ${{ steps.scope.outputs.video == 'true' && secrets.QA_EVIDENCE_TOKEN || '' }}
+          REPO_ID: ${{ github.event.repository.id }}
+          AFFECTED_APPS: ${{ steps.scope.outputs.apps }}
+          VIDEO: ${{ steps.scope.outputs.video }}
+          COMPOSE: ${{ steps.scope.outputs.compose }}
+          CI: 'true'
+        run: |
+          set -o pipefail
+          droid plugin list --scope project || true
+          EXTRA=""
+          if [ "$VIDEO" = "true" ]; then
+            EXTRA="$EXTRA Use droid-control Capture and upload video evidence per the qa skill's Evidence Capture rules."
+          fi
+          if [ "$COMPOSE" = "true" ]; then
+            EXTRA="$EXTRA Run droid-control Compose for each captured flow before upload."
+          fi
+          droid exec --auto high "You are running in a non-interactive CI environment. There is NO human available. Do NOT use AskUser, do NOT wait for confirmations, do NOT pause for input. Run the qa skill (.factory/skills/qa/SKILL.md). The diff base is origin/${BASE_REF}. Affected apps detected from config.yaml path_patterns: ${AFFECTED_APPS}. RUN_ID is ${RUN_ID}. The local stack (if needed) is already running on http://localhost:3000 with logs in ${QA_LOG_DIR}; the website dev server (if needed) is on http://localhost:3002; the CLI (if needed) is built. If a service is not answering, report its flows BLOCKED with the relevant log tail. Read video_evidence and droid_control.compose from config.yaml.${EXTRA} Write the final report to qa-results/report.md" 2>&1 | tee qa-output.txt
+
+      # Artifacts and comments are not secret-masked; Twenty API keys and session tokens are JWTs.
+      - name: Scrub tokens from outputs
+        if: always()
+        run: |
+          shopt -s globstar nullglob
+          for file in qa-results/**/*.md qa-results/**/*.txt qa-results/**/*.json qa-output.txt "$QA_LOG_DIR"/*.log; do
+            [ -f "$file" ] || continue
+            sed -i -E \
+              -e 's/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED_TOKEN]/g' \
+              -e 's/(Bearer )[A-Za-z0-9._~+\/-]{16,}=*/\1[REDACTED_TOKEN]/g' \
+              -e 's/(fk-|ghp_|github_pat_)[A-Za-z0-9_-]{16,}/[REDACTED_TOKEN]/g' \
+              "$file"
+          done
+
+      - name: Upload QA artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qa-results-${{ github.run_id }}
+          path: |
+            qa-results/
+            qa-output.txt
+            /tmp/qa-stack/*.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Post QA report as PR comment
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            if [ -f qa-results/report.md ]; then
+              if ! head -n 5 qa-results/report.md | grep -q '^## QA Report'; then echo '## QA Report'; echo; fi
+              cat qa-results/report.md
+            else
+              echo '## QA Report'
+              echo
+              echo ':no_entry: QA produced no report.'
+              if [ -f qa-output.txt ]; then
+                echo
+                echo '<details><summary>QA output (last 200 lines)</summary>'
+                echo
+                echo '```'
+                tail -n 200 qa-output.txt
+                echo '```'
+                echo '</details>'
+              fi
+            fi
+          } > report-body.md
+          # GitHub rejects comment bodies over 65,536 characters.
+          {
+            echo '<!-- qa-report -->'
+            head -c 60000 report-body.md
+            printf '\n\n---\n\nScreenshots and logs: [qa-results-%s artifact](%s#artifacts) · [Workflow run](%s) · Informational check, does not block merge.\n' "$GITHUB_RUN_ID" "$RUN_URL" "$RUN_URL"
+          } > comment.md
+          COMMENT_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- qa-report -->"))) | .id' \
+            | jq -rs 'first // empty')
+          if [ -n "$COMMENT_ID" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" -F body=@comment.md > /dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@comment.md > /dev/null
+          fi

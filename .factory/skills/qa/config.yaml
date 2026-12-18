@@ -1,0 +1,152 @@
+# Single source of truth for the qa skill family (.factory/skills/qa*).
+# Never put passwords, API keys or tokens here; reference them by name only.
+project: twenty-sen
+platform: github
+imagemagick: true
+video_evidence: false # record interactive flows through droid-control
+droid_control:
+  plugin: droid-control@factory-plugins
+  compose: false # runtime toggle for edited MP4 output; only applies when video_evidence is true
+
+environments:
+  local:
+    # Stack built from the checked-out branch: the server serves the built
+    # front, so UI and API share one origin. Workspace pages live on
+    # subdomains (app.localhost:3000, apple.localhost:3000).
+    url: http://localhost:3000
+    api_url: http://localhost:3000
+    health_url: http://localhost:3000/healthz
+    restrictions:
+      - Only target the branch's own local stack; never fall back to a hosted environment for PR QA
+      - Never run against production (app.twenty.com, api.twenty.com) or any customer workspace
+      - Database is disposable; reset it instead of hand-deleting data
+  local-dev:
+    # Optional hot-reload setup on a developer machine (yarn start):
+    # Vite front on 3001, API on 3000. Uses the same seeded database.
+    url: http://localhost:3001
+    api_url: http://localhost:3000
+    health_url: http://localhost:3000/healthz
+    restrictions:
+      - Same as local
+  website-local:
+    url: http://localhost:3002
+    restrictions:
+      - Never submit website forms or checkout against production webhooks or live Stripe
+
+default_target: local
+
+auth:
+  method: email-password
+  provider: custom (passport-jwt session cookie); Google/Microsoft OAuth and SAML SSO are disabled locally
+  login_steps: 'Open the base URL -> "Continue with Email" -> enter persona email -> Continue -> password -> Sign in -> "Choose a workspace" -> Apple'
+  api: 'Bearer API key minted per run in Settings > Developers > API Keys (see qa-api); never written to qa-results/'
+
+# All seeded users share one public dev password. It is read at run time from
+# DEFAULT_PASSWORD in packages/twenty-e2e-testing/.env.example (local seed only).
+# The Admin Panel (server-level) is open to every seeded user except Scott; workspace
+# roles below only govern workspace settings and records.
+personas:
+  - name: admin
+    description: 'Workspace admin: full access to records, settings, members, roles, data model and API keys'
+    email: jane.austen@apple.dev
+    credentials_source: env-var
+    secret_name: DEFAULT_PASSWORD (packages/twenty-e2e-testing/.env.example)
+    test_focus: [settings, data model, members and roles, API keys, workflows]
+    cannot_do: []
+  - name: member
+    description: 'Everyday CRM user: reads, creates, edits and deletes records'
+    email: jony.ive@apple.dev
+    credentials_source: env-var
+    secret_name: DEFAULT_PASSWORD (packages/twenty-e2e-testing/.env.example)
+    test_focus: [records, views, search, record show page]
+    cannot_do: [edit workspace settings, change the data model, manage members or roles, create API keys]
+  - name: guest
+    description: 'Read-only guest role'
+    email: phil.schiler@apple.dev
+    credentials_source: env-var
+    secret_name: DEFAULT_PASSWORD (packages/twenty-e2e-testing/.env.example)
+    test_focus: [record read access, read-only UI states]
+    cannot_do: [create records, edit field values, delete records, edit settings]
+  - name: restricted
+    description: 'Object-restricted role (the default e2e login): everything except reading Rockets and updating Pets'
+    email: tim@apple.dev
+    credentials_source: env-var
+    secret_name: DEFAULT_LOGIN / DEFAULT_PASSWORD (packages/twenty-e2e-testing/.env.example)
+    test_focus: [object-level permissions, admin panel and feature flags]
+    cannot_do: [see Rocket records, update Pet records]
+  - name: no_admin_panel
+    description: 'Impersonate-only role and no server admin panel access; use for negative Admin Panel checks'
+    email: scott.forstall@apple.dev
+    credentials_source: env-var
+    secret_name: DEFAULT_PASSWORD (packages/twenty-e2e-testing/.env.example)
+    test_focus: [admin panel access denial]
+    cannot_do: [open Settings > Admin Panel, toggle feature flags]
+  - name: new_user
+    description: 'Fresh signup with a new workspace, no existing data'
+    email_pattern: 'qa+signup_{RUN_ID}@example.com'
+    test_focus: [signup, workspace creation, onboarding, empty states]
+
+apps:
+  web:
+    path_patterns:
+      - packages/twenty-front/**
+      - packages/twenty-ui/**
+      - packages/twenty-front-component-renderer/**
+      - packages/twenty-shared/**
+    skill: qa-web
+    test_tool: agent-browser
+    build_command: 'npx nx build twenty-shared && NODE_ENV=production npx nx build twenty-front && npx nx build twenty-server'
+  api:
+    path_patterns:
+      - packages/twenty-server/**
+      - packages/twenty-emails/**
+      - packages/twenty-shared/**
+    skill: qa-api
+    test_tool: curl
+    build_command: 'npx nx build twenty-shared && NODE_ENV=production npx nx build twenty-front && npx nx build twenty-server'
+  cli:
+    path_patterns:
+      - packages/twenty-cli/**
+      - packages/twenty-sdk/**
+      - packages/twenty-client-sdk/**
+      - packages/create-twenty-app/**
+    skill: qa-cli
+    test_tool: tuistory
+    build_command: 'npx nx build twenty-cli'
+  website:
+    path_patterns:
+      - packages/twenty-website/**
+    skill: qa-website
+    test_tool: agent-browser
+    build_command: 'npx nx run-many -t build -p twenty-shared twenty-ui'
+
+# Database-backed per-workspace flags (twenty-shared FeatureFlagKey), no SaaS provider.
+feature_flags:
+  provider: custom (core."featureFlag" table)
+  dashboard_url: http://localhost:3000/settings/admin-panel
+  how_to_override: 'Sign in as a user with admin-panel access (every seeded user except Scott), open Settings > Admin Panel, find the Apple workspace and toggle the flag. Reload the app afterwards.'
+
+# All external services are disabled in the local stack. Flows that need them
+# are reported BLOCKED with the reason, not skipped silently.
+integrations:
+  email:
+    provider: nodemailer (EMAIL_DRIVER=LOGGER locally)
+    how_to_read: 'The email queue job runs in the worker, so emails are written to worker.log; read verification and invite links from there'
+  payments:
+    provider: stripe
+    status: disabled (IS_BILLING_ENABLED unset); report billing flows as BLOCKED
+  messaging_calendar_sync:
+    provider: Gmail / Microsoft Graph / IMAP-SMTP-CalDAV
+    status: disabled; report sync flows as BLOCKED
+  ai:
+    provider: OpenAI / Anthropic / Google
+    status: no keys in the local stack; report AI chat and AI workflow steps as BLOCKED
+  storage:
+    provider: local disk (STORAGE_TYPE=local)
+
+cleanup:
+  auto_cleanup: true
+  strategy: reset-db
+  instructions: 'CI starts from a freshly seeded database every run. Locally, run `npx nx database:reset twenty-server` before or after a QA run. Prefix anything QA creates with qa-<RUN_ID> so it is easy to spot.'
+
+failure_learning: suggest_in_report
