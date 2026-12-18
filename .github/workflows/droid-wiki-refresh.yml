@@ -3,6 +3,8 @@ name: Droid Wiki Refresh
 on:
   push:
     branches: [main]
+    # Merging the wiki PR changes only droid-wiki/ and must not start another run.
+    paths-ignore: ['droid-wiki/**']
 
 # The job that runs /wiki is read-only: the agent reads the whole repository
 # and the pages restored from the unmerged rolling branch, so it must not be
@@ -35,10 +37,11 @@ jobs:
 
       - name: Restore the previous wiki from the rolling branch
         # Copies only droid-wiki/ into the working tree, without switching
-        # branches, so /wiki finds its previous wiki on disk. On the first
+        # branches, so /wiki finds its previous wiki on disk. --no-overlay drops
+        # pages that main still has but the rolling branch deleted. On the first
         # run the branch does not exist yet and /wiki generates the whole wiki.
         run: |
-          if git fetch origin "$WIKI_BRANCH" 2>/dev/null && git checkout FETCH_HEAD -- droid-wiki; then
+          if git fetch origin "$WIKI_BRANCH" 2>/dev/null && git checkout --no-overlay FETCH_HEAD -- droid-wiki; then
             echo "Restored droid-wiki/ from $WIKI_BRANCH; the wiki refresh updates only the pages whose code changed."
           else
             echo "No previous wiki on $WIKI_BRANCH; this run generates the whole wiki."
@@ -83,6 +86,11 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
+
+      # download-artifact only adds files, so clear main's copy first or pages
+      # that /wiki deleted or renamed would never leave the tree.
+      - name: Clear the previous wiki
+        run: rm -rf droid-wiki
 
       - name: Pick up the generated wiki
         uses: actions/download-artifact@v4
