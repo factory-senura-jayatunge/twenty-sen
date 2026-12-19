@@ -1671,8 +1671,7 @@
           "outputTokensPerSecond": 341,
           "costPerTask": 0.21,
           "measuredAt": "2026-12-17"
-        },
-        "isDeprecated": true
+        }
       },
       {
         "name": "gemini-3.1-flash-lite-image",
@@ -1934,6 +1933,18 @@
           "costPerTask": 0.69,
           "measuredAt": "2026-12-17"
         }
+      },
+      {
+        "name": "gemini-helium",
+        "label": "Gemini Helium",
+        "modelFamily": "GEMINI",
+        "inputCostPerMillionTokens": 1.5,
+        "outputCostPerMillionTokens": 7.5,
+        "cachedInputCostPerMillionTokens": 0.075,
+        "contextWindowTokens": 1048576,
+        "maxOutputTokens": 65536,
+        "modalities": ["image", "video", "audio", "pdf"],
+        "supportsReasoning": true
       },
       {
         "name": "gemini-pro-latest",
@@ -2234,7 +2245,7 @@
         "modelFamily": "MISTRAL",
         "inputCostPerMillionTokens": 1.4,
         "outputCostPerMillionTokens": 4.4,
-        "cachedInputCostPerMillionTokens": 0.14,
+        "cachedInputCostPerMillionTokens": 0.18,
         "contextWindowTokens": 1048576,
         "maxOutputTokens": 128000,
         "modalities": ["image"],
